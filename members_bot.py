@@ -4,7 +4,7 @@
 روش کار:
   1) ادمین /start می‌زنه؛ اگه اکانت وصل نباشه، شماره و کد تأیید رو می‌فرسته (اکانت باید مالک/ادمین کانال باشه).
   2) از منو یکی رو انتخاب می‌کنه:
-     📥 استخراج یوزرنیم‌ها : لینک کانال → همه‌ی @یوزرنیم‌ها به‌صورت متن + فایل txt.
+     📥 استخراج یوزرنیم‌ها : لینک کانال یا گروه (splus.ir/joingroup/...) → همه‌ی @یوزرنیم‌ها به‌صورت متن + فایل txt.
         (لیست استخراج‌شده برای افزودن هم آماده می‌شه.)
      ➕ افزودن اعضا به کانال: لیست یوزرنیم‌ها (متن یا فایل) + لینک کانال مقصد → «شروع».
         سرعت خودکاره: از ADD_DELAY_MIN شروع می‌شه و با هر «صبر کن» سروش‌پلاس کند می‌شه.
@@ -240,8 +240,12 @@ def normalize_phone(s):
 
 
 def _invite_hash(s):
-    m = re.search(r'(?:joinchat/|/\+|^\+)([A-Za-z0-9_\-]{8,})', s)
+    m = re.search(r'(?:joinchat/|joingroup/|joinchannel/|/\+|^\+)([A-Za-z0-9_\-]{8,})', s)
     return ('invite', m.group(1)) if m else None
+
+
+def _is_invite(s):
+    return bool(re.search(r'joinchat|joingroup|joinchannel', s, re.I) or re.search(r'/\+', s) or s.startswith('+'))
 
 
 def parse_channel(raw, allow_plain=True):
@@ -249,7 +253,7 @@ def parse_channel(raw, allow_plain=True):
     s = str(raw or '').strip()
     if not s or len(s) > 200 or '\n' in s:
         return None
-    if 'joinchat' in s.lower() or re.search(r'/\+', s) or s.startswith('+'):
+    if _is_invite(s):
         return _invite_hash(s)
     if allow_plain and re.fullmatch(r'-?\d{5,}', s):
         return int(s)
@@ -301,7 +305,7 @@ def parse_dest(raw):
         return None
     if re.search(r'(splus\.ir|sapp\.ir|t\.me|telegram\.me)/', s, re.I) is None:
         return None
-    if 'joinchat' in s.lower() or re.search(r'/\+', s):
+    if _is_invite(s):
         return _invite_hash(s)
     name = s.split('?')[0].rstrip('/').split('/')[-1].lstrip('@')
     return name if re.fullmatch(r'[A-Za-z][\w.\-]{2,63}', name) else None
@@ -359,7 +363,12 @@ def ref_label(ref):
 
 
 def _is_chan(e):
-    return e is not None and (getattr(e, 'broadcast', False) or getattr(e, 'megagroup', False))
+    if e is None:
+        return False
+    if getattr(e, 'broadcast', False) or getattr(e, 'megagroup', False):
+        return True
+    # گروه معمولی (غیر سوپرگروه)
+    return tl_types is not None and isinstance(e, tl_types.Chat) and not getattr(e, 'deactivated', False)
 
 
 async def list_admin_channels(client, limit=60, admin_only=True):
@@ -386,7 +395,7 @@ async def list_admin_channels(client, limit=60, admin_only=True):
     return out
 
 
-async def get_channel_entity(client, ref):
+async def get_channel_entity(client, ref, join=False):
     """ref: یوزرنیم (str)، آیدی عددی (int)، ('invite', hash) یا موجودیتِ آماده."""
     if isinstance(ref, tuple) and ref and ref[0] == 'invite':
         try:
@@ -394,6 +403,15 @@ async def get_channel_entity(client, ref):
         except Exception as e:
             raise RuntimeError(f'لینک دعوت باز نشد ({e!r}). به‌جاش از /channels استفاده کن.')
         chat = getattr(info, 'chat', None)
+        if chat is None and join:
+            # اکانت هنوز عضو گروه/کانال نیست؛ برای خوندن اعضا با همین لینک عضو می‌شه
+            try:
+                upd = await client(tl_functions.messages.ImportChatInviteRequest(hash=ref[1]))
+            except Exception as e:
+                raise RuntimeError(f'عضو شدن اکانت با این لینک ناموفق بود ({e!r}). اگه گروه تأیید ادمین می‌خواد، '
+                                   'اکانت رو دستی عضو کن و دوباره بفرست.')
+            chats = getattr(upd, 'chats', None) or []
+            chat = chats[0] if chats else None
         if chat is None:
             raise RuntimeError('اکانت عضو این کانال نیست؛ لینک دعوت فقط وقتی کار می‌کنه که اکانت قبلاً عضو/ادمین '
                                'کانال باشه. اکانت رو تو کانال اضافه کن یا از /channels استفاده کن.')
@@ -428,7 +446,11 @@ async def add_one(client, dest_inp, username):
     res = None
     for attempt in range(2):
         try:
-            res = await client(tl_functions.channels.InviteToChannelRequest(channel=dest_inp, users=[ent]))
+            if tl_types is not None and isinstance(dest_inp, tl_types.InputPeerChat):
+                res = await client(tl_functions.messages.AddChatUserRequest(
+                    chat_id=dest_inp.chat_id, user_id=ent, fwd_limit=50))
+            else:
+                res = await client(tl_functions.channels.InviteToChannelRequest(channel=dest_inp, users=[ent]))
             break
         except Exception as e:
             m = re.search(r'wait of (\d+) seconds', repr(e), re.I)
@@ -625,8 +647,20 @@ async def _collect(client, inp, mk, found, errors):
 
 async def fetch_members(client, name, progress=None):
     """→ (found: {user_id: user|None}, total_in_channel|None). خطا → Exception."""
-    ch = await get_channel_entity(client, name)
+    ch = await get_channel_entity(client, name, join=True)
     inp = await client.get_input_entity(ch)
+
+    if tl_types is not None and isinstance(inp, tl_types.InputPeerChat):
+        # گروه معمولی: لیست اعضا یک‌جا با GetFullChat میاد
+        full = await client(tl_functions.messages.GetFullChatRequest(chat_id=inp.chat_id))
+        by_id = {getattr(u, 'id', None): u for u in (getattr(full, 'users', None) or [])}
+        parts = getattr(getattr(getattr(full, 'full_chat', None), 'participants', None), 'participants', None) or []
+        found = {}
+        for pt in parts:
+            uid = getattr(pt, 'user_id', None)
+            if uid is not None:
+                found[uid] = by_id.get(uid)
+        return found, len(found)
 
     found, errors = {}, []
     makers = (lambda: tl_types.ChannelParticipantsRecent(),
@@ -741,7 +775,7 @@ def run_extract_job(name):
     except Exception as e:
         print('[members] job error:', repr(e))
         notify(f'❌ نتونستم اعضای کانال رو بخونم.\nمطمئن شو لینک درسته و اکانت ({S["account"] or "؟"}) '
-               f'مالک/ادمین کانال هست.\nخطا: {e!r}')
+               f'مالک/ادمین کانال (یا عضو گروه) هست.\nخطا: {e!r}')
     finally:
         S['busy'] = False
 
@@ -919,10 +953,11 @@ def show_menu(text='یکی از گزینه‌ها رو انتخاب کن:'):
 
 def enter_extract():
     S.update(mode='extract', state='extract')
-    send_message(UID(), '🔗 لینک یا @یوزرنیم کانال رو بفرست.\n'
-                           '🔒 برای کانال خصوصی: لینک دعوت (https://splus.ir/+...) رو بفرست، یا /channels بزن '
-                           'تا لیست کانال‌های اکانت رو ببینی و با شماره انتخاب کنی.\n'
-                           '(اکانت وصل‌شده باید مالک/ادمین اون کانال باشه)\nبرگشت به منو: /menu', MENU_KB)
+    send_message(UID(), '🔗 لینک یا @یوزرنیم کانال/گروه رو بفرست.\n'
+                           '🔒 برای خصوصی: لینک دعوت (https://splus.ir/+... یا https://splus.ir/joingroup/...) '
+                           'رو بفرست، یا /channels بزن تا لیست کانال‌ها/گروه‌های اکانت رو ببینی و با شماره انتخاب کنی.\n'
+                           '(برای کانال: اکانت باید مالک/ادمین باشه. برای گروه: عضو بودن کافیه؛ با لینک دعوت '
+                           'اگه عضو نباشه خودش عضو می‌شه)\nبرگشت به منو: /menu', MENU_KB)
 
 
 def enter_add():
@@ -1106,8 +1141,8 @@ def handle_message(m):
         if text and not cmd:
             name = parse_channel(text, allow_plain=True)
             if name is None:
-                send_message(chat_id, '❌ لینک یا یوزرنیم کانال معتبر نیست. مثل https://splus.ir/mychannel، '
-                                      '@mychannel یا لینک دعوت خصوصی. یا /channels بزن.')
+                send_message(chat_id, '❌ لینک یا یوزرنیم کانال/گروه معتبر نیست. مثل https://splus.ir/mychannel، '
+                                      '@mychannel یا لینک دعوت (joingroup/...). یا /channels بزن.')
             else:
                 spawn(run_extract_job, name)
         return
